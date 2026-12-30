@@ -1,0 +1,112 @@
+name: Build WPR003N V16 (18.06-k5.4 + ksmbd SMB1/2/3)
+
+on:
+  workflow_dispatch:
+  repository_dispatch:
+
+env:
+  # 上游源码：noame19/immortalwrt 的 openwrt-18.06-k5.4 分支（内核 5.4.203，自带 pisen_wpr003n 设备）
+  # 本仓库只需要放：diy-part1.sh / diy-part2.sh / wpr003n.config / .github/workflows/build-wpr003n.yml
+  REPO_URL: https://github.com/noame19/immortalwrt.git
+  REPO_BRANCH: openwrt-18.06-k5.4
+  CONFIG_FILE: wpr003n.config
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-part2.sh
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    # 18.06 需要 gcc-9 / python2，ubuntu-22.04 上都能装；不要用 24.04
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Initialization environment
+      run: |
+        set -e
+        # 腾出磁盘空间（runner 根分区约 14GB 可用，18.06 全量编译需要 ~10GB）
+        sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+        sudo -E apt-get -qq update
+        sudo -E apt-get -qq install -y --no-install-recommends \
+          build-essential ccache file flex bison gawk gettext git rsync subversion swig texinfo \
+          unzip xmlto zip wget curl ca-certificates \
+          libncurses5-dev libncursesw5-dev libssl-dev libelf-dev libltdl-dev libblkid-dev \
+          libxml-parser-perl zlib1g-dev gcc-multilib \
+          gcc-9 g++-9 python2 python3 python3-distutils
+        # 18.06 老内核/工具用 gcc-9 最稳（22.04 默认 gcc-11/12）
+        sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-9 90
+        sudo update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-9 90
+        # 18.06 的 feeds 脚本需要 python2
+        sudo ln -sf /usr/bin/python2 /usr/bin/python
+        sudo timedatectl set-timezone "$TZ"
+        sudo mkdir -p /workdir
+        sudo chown "$USER:$GROUPS" /workdir
+        gcc --version | head -1
+        python --version
+        df -hT / /workdir
+
+    - name: Clone source code
+      working-directory: /workdir
+      run: |
+        git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" openwrt
+        ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+
+    - name: "diy-part1 (rootfs: ksmbd 配置 / 后端切换 / 双写共享 / 热插拔)"
+      run: |
+        set -e
+        chmod +x "$GITHUB_WORKSPACE/$DIY_P1_SH"
+        cd openwrt
+        "$GITHUB_WORKSPACE/$DIY_P1_SH"
+
+    - name: Update feeds
+      run: |
+        set -e
+        cd openwrt
+        ./scripts/feeds update -a
+
+    - name: Install feeds
+      run: |
+        set -e
+        cd openwrt
+        ./scripts/feeds install -a
+        # ksmbd 来自 immortalwrt/packages openwrt-18.06 分支（kernel/ksmbd + net/ksmbd-tools）
+        ls -d package/feeds/packages/ksmbd-tools package/feeds/packages/ksmbd
+
+    - name: "diy-part2 (.config + 校验 ksmbd 配置)"
+      run: |
+        set -e
+        cp "$GITHUB_WORKSPACE/$CONFIG_FILE" openwrt/.config
+        chmod +x "$GITHUB_WORKSPACE/$DIY_P2_SH"
+        cd openwrt
+        "$GITHUB_WORKSPACE/$DIY_P2_SH"
+
+    - name: Download packages
+      run: |
+        set -e
+        cd openwrt
+        make defconfig
+        make download -j8 || make download -j1 V=s
+
+    - name: Compile firmware
+      run: |
+        set -e
+        cd openwrt
+        echo "$(nproc) threads"
+        make -j"$(nproc)" || make -j1 V=s
+
+    - name: Collect firmware
+      run: |
+        set -e
+        mkdir -p "$GITHUB_WORKSPACE/out"
+        cp openwrt/bin/targets/ath79/generic/*-sysupgrade.bin "$GITHUB_WORKSPACE/out/"
+        ls -la "$GITHUB_WORKSPACE/out"
+
+    - name: Upload firmware
+      uses: actions/upload-artifact@v4
+      with:
+        name: WPR003N-V16-sysupgrade
+        path: out/*.bin
+        if-no-files-found: error
