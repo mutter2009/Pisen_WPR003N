@@ -12,6 +12,18 @@
 
 echo "== diy-part2: 生成完整 .config（18.06-k5.4 + ksmbd SMB1/2/3 + samba36 兜底）=="
 
+# ---------- 兜底修复 feeds/packages/utils/vim 的 host 构建 ----------
+# 该 Makefile include 了 host-build.mk 但没有 $(eval $(call HostBuild))，
+# 任何包若声明 PKG_BUILD_DEPENDS:=vim/host（如 19.07 的 ttyd），就会报
+#   make[3]: *** No rule to make target 'host-compile'.  Stop.
+# diy-part1 已把 ttyd 的 vim/host 依赖去掉；这里再给 vim 补上 HostBuild，
+# 双保险（若 vim 未被触发 host 编译，这行不产生任何构建开销）。
+VIM_MK="feeds/packages/utils/vim/Makefile"
+if [ -f "$VIM_MK" ] && ! grep -q 'call HostBuild' "$VIM_MK"; then
+    printf '\n$(eval $(call HostBuild))\n' >> "$VIM_MK"
+    echo "  已为 $VIM_MK 补上 \$(eval \$(call HostBuild))"
+fi
+
 # 在已写入的目标设备基础上，追加所需包
 cat >> .config <<'EOF'
 # ---------- SMB 内核服务（默认后端）：SMB1(NT1) / SMB2.0 / SMB2.1 / SMB3.0 / SMB3.02 / SMB3.1.1 ----------

@@ -113,8 +113,9 @@ ksmbd 不需要外挂仓库：**现有 feeds 里就有**（`immortalwrt/packages
 wpr003n-overlay-V16/
 ├── .github/workflows/build-wpr003n.yml   ← GitHub Actions 工作流（手动触发）
 ├── wpr003n.config                        ← 极简目标配置
-├── diy-part1.sh                          ← 引入 ttyd + rootfs 注入（ksmbd 配置/后端切换/双写共享/热插拔）
+├── diy-part1.sh                          ← 引入 ttyd + rootfs 注入（ksmbd 配置/后端切换/双写共享/热插拔/UDPBD 服务）
 ├── diy-part2.sh                          ← 追加软件包 + defconfig + 校验 ksmbd 配置 + 字体美化
+├── udpbd-server                          ← UDPBD 服务端预编译二进制（mips 大端 musl，636KB，必须放在仓库根目录）
 ├── build-locally.sh                      ← WSL2 / Ubuntu 本地编译（含自动复制固件到 C 盘）
 ├── test-hotplug.sh                       ← 热插拔/共享同步逻辑回归测试（Linux 上 sudo 跑）
 ├── LOCAL-BUILD.md                        ← 编译手把手教程
@@ -138,19 +139,43 @@ sudo bash build-locally.sh
 **方式 B — GitHub Actions（不想装 WSL 时用这个）**：
 
 1. 新建一个 GitHub 仓库（public 免额度，private 每月 2000 分钟也够一次 40~60 分钟的编译）。
-2. 仓库根目录只需要 4 个文件（其余 md/测试脚本不用传）：
+2. 仓库根目录需要 5 个文件（其余 md/测试脚本不用传）：
    - `diy-part1.sh`
    - `diy-part2.sh`
    - `wpr003n.config`
+   - `udpbd-server`（UDPBD 服务端二进制，636KB，直接从 update zip 里拖上去）
    - `.github/workflows/build-wpr003n.yml`（网页上新建文件时直接输入带斜杠的完整路径即可建出目录）
    也可以直接解压 `wpr003n-overlay-V16.zip` 后整包上传（`Add file → Upload files` 支持拖整个文件夹）。
 3. 仓库 → **Actions** → 选 **Build WPR003N V16 (18.06-k5.4 + ksmbd SMB1/2/3)** → **Run workflow**。
+   > 工作流只有 `workflow_dispatch`（手动），不监听 push/pull_request：**往仓库传文件不会自动触发编译**。
+   > 如果以前传过 V15 / P3TERX 模板的 workflow，请到仓库 `.github/workflows/` 里把其它 `.yml` 删掉，否则它们可能还带 `on: push`。
 4. 等 40~60 分钟跑完 → 在本次 run 页面底部 **Artifacts** 下载 `WPR003N-V16-sysupgrade` → 解压得到 `immortalwrt-ath79-generic-pisen_wpr003n-squashfs-sysupgrade.bin`。
 5. 失败的话把失败步骤（Install feeds / diy-part2 / Compile firmware）最后 50 行日志发出来。
+
+> 已修复的编译坑：**`package/feeds/packages/vim [host] failed to build` / `No rule to make target 'host-compile'`**。
+> 原因：从 19.07 引入的 `ttyd 1.5.2` 写了 `PKG_BUILD_DEPENDS:=vim/host`（只为拿 `xxd` 生成 `html.h`），而 18.06 feed 的 vim 包 `include` 了 `host-build.mk` 却没写 `$(eval $(call HostBuild))`，host 构建没有目标可执行。
+> 修复：`diy-part1.sh` 删掉 ttyd 的 `vim/host` 依赖；构建机 apt 装 `xxd`（`ttyd` 的 CMake 用 PATH 里的 `xxd`）；`diy-part2.sh` 再给 vim 补 `$(eval $(call HostBuild))` 兜底；工作流里加了防回归检查。
 
 > 工作流已按 2026 年的 GitHub 环境修过：`checkout@v4` + `upload-artifact@v4`（v3 已停用）、去掉第三方 cache action 和外链依赖脚本、apt 包清单写死、`[ -e ] && mv` 改成 if 判断（原来在 `bash -e` 下会直接让步骤失败）。
 
 > ⚠️ 只刷 **`immortalwrt-ath79-generic-pisen_wpr003n-squashfs-sysupgrade.bin`**（前缀 `immortalwrt-`），别刷 factory 版。
+
+---
+
+## 七点五、UDPBD 服务（PS2 整盘共享，开机自启）
+
+固件内置 `udpbd-server`（mips 大端 musl 预编译版，与 V15 上实测可用的同一文件），首次开机默认**启用 + 开机自启**：
+
+- 服务脚本 `/etc/init.d/udpbd`，**START=20**（`S20network` 之后、`samba` S40 / `ksmbd` S98 之前），procd 托管、异常退出自动重启。
+- 实际启动的是 `/usr/sbin/udpbd-run`：每 2 秒检查一次整盘设备（`/dev/sda` → `sdb` → `sdc` → `sdd`），发现后 `exec udpbd-server /dev/sda`。开机时 USB 枚举慢也不会漏，且不阻塞 rcS；拔盘后重新插上也能自动恢复。
+- 共享的是**整盘**（`/dev/sda`），不是分区（`/dev/sda1`）；UDP 端口固定 **48573 (0xBDBD)**。
+- LuCI 新增 **NAS → UDPBD 服务**：
+  - **启用 UDPBD 服务**：关掉立即 `stop`，开机也不跑；
+  - **开机自启动**：控制 `/etc/rc.d/S20udpbd`（不勾选则只手动启动）；
+  - **共享设备**：`auto` 或手填 `/dev/sda`、`/dev/sdb`；
+  - 点「保存并应用」后调用 `/usr/sbin/wpr003n-udpbd-apply` 立即生效。
+- 命令行核对：`/etc/init.d/udpbd running && echo running`、`ps | grep [u]dpbd-server`、`logread -e udpbd`。
+- 与 SMB 并存：SMB 用 `/dev/sda1` 分区挂载，UDPBD 用 `/dev/sda` 整盘，互不冲突；但 UDPBD 使用中**不要热插拔 U 盘**。
 
 ---
 

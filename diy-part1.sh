@@ -25,7 +25,35 @@ set -e
 echo "== diy-part1: WPR003N V16 准备 =="
 
 mkdir -p files/etc/uci-defaults files/etc/hotplug.d/block files/etc/config \
-         files/usr/sbin files/usr/lib/lua/luci/controller files/usr/lib/lua/luci/model/cbi
+         files/usr/sbin files/usr/bin files/etc/init.d \
+         files/usr/lib/lua/luci/controller files/usr/lib/lua/luci/model/cbi
+
+# 脚本所在目录（= 仓库根目录 / GitHub workspace），用于查找随仓库上传的 udpbd-server 二进制
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# ============================================================
+# 0) 引入 udpbd-server（PS2 UDPBD 整盘共享服务端，预编译二进制）
+#    - mips 大端 + musl 动态链接（解释器 /lib/ld-musl-mips-sf.so.1），
+#      与 18.06 mips_24kc_musl 固件完全匹配，且已在 WPR003N 上实测可用，无需重编
+#    - 二进制放在仓库根目录（文件名 udpbd-server），随 update zip 一起提供
+# ============================================================
+UDPBD_BIN=""
+for cand in "$SCRIPT_DIR/udpbd-server" "$SCRIPT_DIR/udpbd-server_1.0-1_mips_24kc" "$GITHUB_WORKSPACE/udpbd-server" "./udpbd-server" "$SCRIPT_DIR/files/usr/bin/udpbd-server"; do
+    if [ -f "$cand" ]; then UDPBD_BIN="$cand"; break; fi
+done
+if [ -z "$UDPBD_BIN" ]; then
+    echo "错误：找不到 udpbd-server 二进制（mips 大端 musl 版）。"
+    echo "  请把 udpbd-server 文件放到仓库根目录（与 diy-part1.sh 同级）后重新编译。"
+    exit 1
+fi
+MAGIC=$(head -c 4 "$UDPBD_BIN" | od -An -tx1 | tr -d ' \n')
+if [ "$MAGIC" != "7f454c46" ]; then
+    echo "错误：$UDPBD_BIN 不是 ELF 二进制（magic=$MAGIC）"
+    exit 1
+fi
+cp -f "$UDPBD_BIN" files/usr/bin/udpbd-server
+chmod 0755 files/usr/bin/udpbd-server
+echo "  已加入 udpbd-server: $UDPBD_BIN ($(wc -c < files/usr/bin/udpbd-server) bytes)"
 
 # ============================================================
 # 1) 引入 ttyd + luci-app-ttyd（18.06 feed 没有，从 19.07 取）
@@ -103,6 +131,15 @@ cp -r "$PKG_DIR/utils/ttyd"        "$IMPORT_DIR/"
 cp -r "$PKG_DIR/libs/libwebsockets" "$IMPORT_DIR/"
 cp -r "$PKG_DIR/libs/libuv"         "$IMPORT_DIR/"
 cp -r "$LUCI_DIR/applications/luci-app-ttyd" "$IMPORT_DIR/"
+
+# ttyd 1.5.2 的 Makefile 里写着 PKG_BUILD_DEPENDS:=vim/host，只为了拿 host 版 xxd 生成 html.h。
+# 但 18.06 feed 的 vim 包 include 了 host-build.mk 却没有 $(eval $(call HostBuild))，
+# 一旦被这个依赖触发就会报：No rule to make target 'host-compile'。
+# 直接去掉该依赖，改为在构建机上安装 xxd（Ubuntu: apt install xxd），ttyd 的 CMake 会用 PATH 里的 xxd。
+sed -i '/^PKG_BUILD_DEPENDS:=vim\/host/d' "$IMPORT_DIR/ttyd/Makefile"
+if grep -q 'vim/host' "$IMPORT_DIR/ttyd/Makefile"; then
+    echo "  警告：未能从 ttyd/Makefile 移除 vim/host 依赖，请检查该文件"
+fi
 
 # 把 luci-app-ttyd 从【服务】改到【系统】菜单
 sed -i 's/"admin", "services", "ttyd"/"admin", "system", "ttyd"/g' \
@@ -262,6 +299,11 @@ SHAREEOF
 cat > files/etc/config/wpr003n <<'WPRCFG'
 config smb 'smb'
 	option backend 'ksmbd'
+
+config udpbd 'udpbd'
+	option enabled '1'
+	option autostart '1'
+	option device 'auto'
 WPRCFG
 
 cat > files/usr/lib/lua/luci/controller/wpr003n.lua <<'CTRLEOF'
@@ -273,6 +315,7 @@ function index()
 	end
 
 	entry({"admin", "nas", "smb_backend"}, cbi("wpr003n_smb"), _("SMB 服务后端"), 60).dependent = false
+	entry({"admin", "nas", "udpbd"}, cbi("wpr003n_udpbd"), _("UDPBD 服务"), 61).dependent = false
 end
 CTRLEOF
 
@@ -301,6 +344,143 @@ end
 
 return m
 CBIEOF
+
+# ---------- UDPBD 服务：LuCI 页面（NAS -> UDPBD 服务）----------
+cat > files/usr/lib/lua/luci/model/cbi/wpr003n_udpbd.lua <<'CBIEOF'
+local m = Map("wpr003n", translate("UDPBD 服务"),
+	translate("PS2 UDPBD 整盘共享（UDP 端口 48573 / 0xBDBD）。RiptOPL / Neutrino 通过 UDPBD 直接读取整块 U 盘或硬盘，速度比 SMB 更快。"))
+
+local s = m:section(NamedSection, "udpbd", "udpbd", translate("UDPBD 设置"))
+s.addremove = false
+
+local e = s:option(Flag, "enabled", translate("启用 UDPBD 服务"),
+	translate("关闭后立即停止 udpbd-server，开机也不会运行"))
+e.default = "1"
+e.rmempty = false
+
+local a = s:option(Flag, "autostart", translate("开机自启动"),
+	translate("随系统启动自动运行（启动顺序 S20：网络之后、SMB 之前）"))
+a.default = "1"
+a.rmempty = false
+
+local d = s:option(Value, "device", translate("共享设备"),
+	translate("auto = 自动选第一块整盘（/dev/sda → /dev/sdb → ...）；也可手填 /dev/sdb。必须是整盘，不能写分区（不要写 sda1）"))
+d.default = "auto"
+d.rmempty = false
+d:value("auto", translate("自动（/dev/sda 优先）"))
+d:value("/dev/sda", "/dev/sda")
+d:value("/dev/sdb", "/dev/sdb")
+
+local note = s:option(DummyValue, "_note", translate("说明"))
+note.rawhtml = true
+note.cfgvalue = function(self, section)
+	return "<em>UDPBD 直接按整盘读取，使用中不支持热插拔：换盘后请重启路由器，或在本页点「保存并应用」重启服务。PS2 端 RiptOPL 选 UDPBD 协议、静态 IP 与路由器同网段即可。</em>"
+end
+
+function m.on_after_commit(self)
+	luci.sys.call("/usr/sbin/wpr003n-udpbd-apply >/dev/null 2>&1")
+end
+
+return m
+CBIEOF
+
+# ============================================================
+# 4.5) UDPBD 服务：开机自启脚本 + 设备等待包装器 + 开关应用脚本
+# ============================================================
+# /etc/init.d/udpbd —— START=20（网络 S20network 之后、samba S40 之前），
+#   procd 托管；实际启动的是 /usr/sbin/udpbd-run（等整盘出现后再 exec udpbd-server）
+cat > files/etc/init.d/udpbd <<'UDPBDINIT'
+#!/bin/sh /etc/rc.common
+# WPR003N V16: UDPBD 服务（PS2 UDPBD 整盘共享，UDP 48573 / 0xBDBD）
+# 启动顺序 S20：紧跟网络(S20network)，早于 samba(S40) / ksmbd(S98)
+START=20
+STOP=10
+
+USE_PROCD=1
+
+start_service() {
+	local enabled
+	config_load wpr003n
+	config_get_bool enabled udpbd enabled 1
+	[ "$enabled" = "1" ] || return 0
+
+	procd_open_instance udpbd
+	procd_set_param command /usr/sbin/udpbd-run
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger "wpr003n"
+}
+UDPBDINIT
+
+# /usr/sbin/udpbd-run —— 轮询等待整盘设备就绪，然后 exec udpbd-server（前台运行，procd 托管）
+#   - 开机时 USB 枚举常比 S20 慢，这里不阻塞 rcS：procd 后台拉起本脚本，它自己每 2 秒看一次
+#   - udpbd-server 退出（例如拔盘报错）后 procd 会自动重启本脚本，重新等待设备 → 重新插盘也能恢复
+cat > files/usr/sbin/udpbd-run <<'UDPBDRUN'
+#!/bin/sh
+# WPR003N V16: 等待整盘设备就绪后前台运行 udpbd-server
+. /lib/functions.sh
+
+find_device() {
+	local cfgdev
+	config_load wpr003n
+	config_get cfgdev udpbd device auto
+	case "$cfgdev" in
+		""|auto)
+			for d in /dev/sda /dev/sdb /dev/sdc /dev/sdd; do
+				[ -b "$d" ] && { echo "$d"; return 0; }
+			done
+			return 1
+			;;
+		*)
+			[ -b "$cfgdev" ] && { echo "$cfgdev"; return 0; }
+			return 1
+			;;
+	esac
+}
+
+LOGGED=0
+while :; do
+	DEV="$(find_device)"
+	if [ -n "$DEV" ]; then
+		logger -t udpbd "device $DEV ready, starting udpbd-server"
+		exec /usr/bin/udpbd-server "$DEV"
+	fi
+	if [ "$LOGGED" != "1" ]; then
+		logger -t udpbd "waiting for block device (auto: /dev/sda ...)"
+		LOGGED=1
+	fi
+	sleep 2
+done
+UDPBDRUN
+
+# /usr/sbin/wpr003n-udpbd-apply —— LuCI 保存后同步：开机自启(rc.d 符号链接) + 运行状态
+cat > files/usr/sbin/wpr003n-udpbd-apply <<'UDPBDAPPLY'
+#!/bin/sh
+# WPR003N V16: 根据 uci 同步 UDPBD 的开机自启与运行状态
+enabled=$(uci -q get wpr003n.udpbd.enabled);   [ -z "$enabled" ]   && enabled=1
+autostart=$(uci -q get wpr003n.udpbd.autostart); [ -z "$autostart" ] && autostart=1
+
+if [ "$autostart" = "1" ]; then
+	/etc/init.d/udpbd enable  >/dev/null 2>&1
+else
+	/etc/init.d/udpbd disable >/dev/null 2>&1
+fi
+
+if [ "$enabled" = "1" ]; then
+	/etc/init.d/udpbd restart >/dev/null 2>&1
+else
+	/etc/init.d/udpbd stop >/dev/null 2>&1
+	killall udpbd-server 2>/dev/null
+fi
+exit 0
+UDPBDAPPLY
+
+chmod 0755 files/etc/init.d/udpbd files/usr/sbin/udpbd-run files/usr/sbin/wpr003n-udpbd-apply
 
 # ============================================================
 # 5) 首次开机配置脚本（uci-defaults）
@@ -380,6 +560,15 @@ SAMBAEOF
 uci -q set wpr003n.smb=smb
 uci -q set wpr003n.smb.backend='ksmbd'
 uci -q commit wpr003n
+
+# 6.1) UDPBD 服务：默认启用 + 开机自启（NAS -> UDPBD 服务 页面可关）
+uci -q set wpr003n.udpbd=udpbd
+uci -q set wpr003n.udpbd.enabled='1'
+uci -q set wpr003n.udpbd.autostart='1'
+uci -q set wpr003n.udpbd.device='auto'
+uci -q commit wpr003n
+# 写入 /etc/rc.d/S20udpbd 开机自启（S20：紧跟网络，早于 samba S40）
+/etc/init.d/udpbd enable 2>/dev/null || true
 
 # 7) 若开机已插 U 盘**且确实挂载成功**，才添加 ps2 共享
 #     注意：绝不能只看 /dev/sda1 存在就加共享！否则挂载失败时共享会指向 flash 空目录

@@ -85,7 +85,7 @@ sudo apt-get update
 sudo apt-get install -y --no-install-recommends \
     build-essential libncurses5-dev libncursesw5-dev gawk git subversion \
     libssl-dev gettext unzip xmlto zlib1g-dev gcc-multilib flex bc ccache \
-    wget curl ca-certificates \
+    wget curl ca-certificates xxd \
     gcc-9 g++-9 python2
 # 18.06 老内核/工具用 gcc-9 最稳
 sudo update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-9 90
@@ -118,6 +118,7 @@ cd openwrt
 
 echo "== 3/8 复制 DIY 脚本与配置 =="
 cp "$SCRIPT_DIR/diy-part1.sh" "$SCRIPT_DIR/diy-part2.sh" "$SCRIPT_DIR/wpr003n.config" .
+[ -f "$SCRIPT_DIR/udpbd-server" ] && cp "$SCRIPT_DIR/udpbd-server" .
 chmod +x diy-part1.sh diy-part2.sh
 
 echo "== 4/8 注入 rootfs（diy-part1：密码/主机名/IP/ksmbd+后端切换/热插拔/Material）=="
