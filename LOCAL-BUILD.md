@@ -87,8 +87,8 @@ sudo bash build-locally.sh
 1. 检查 Ubuntu 版本（22.04 通过，24.04 提示换版本）
 2. 装编译依赖（含适配 18.06 的 gcc-9、python2）
 3. 浅克隆 `noame19/immortalwrt` 的 `openwrt-18.06-k5.4` 分支
-4. 从 OpenWrt 19.07 引入 `ttyd` + `luci-app-ttyd`
-5. 注入 rootfs（主机名/IP/ksmbd 配置/SMB 后端切换脚本/LuCI 切换页/双写 ps2 共享/热插拔/rc.local/Material）
+4. 从 OpenWrt 19.07 引入 `ttyd` 本体（网页终端菜单由 `files/` 自建 Lua 页面提供）
+5. 注入 rootfs（主机名/IP/ksmbd 配置/SMB 后端切换脚本/LuCI 切换页/双写 ps2 共享/热插拔/rc.local/Material/TTYD 与双网口页面）
 6. 更新并安装 feeds（ksmbd 来自 `immortalwrt/packages` 的 `openwrt-18.06` 分支：`kernel/ksmbd` + `net/ksmbd-tools`）
 7. 生成 `.config`（ksmbd + samba36 兜底 + exFAT/ext4 + ttyd + 主题），**并校验 ksmbd 关键项**（缺就报错退出）
 8. 下载源码包并编译

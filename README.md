@@ -1,78 +1,64 @@
-# WPR003N 极简 SMB 共享固件 · V16（ksmbd SMB1/2/3 + samba36 兜底）
+# WPR003N 极简 SMB 共享固件 · V16（默认 samba36 SMB1 + 可选 ksmbd SMB2/3 + UDPBD）
 
 品胜云路由 **PISEN WPR003N**（AR9341 / ath79 / 16MB Flash / 64MB RAM）专用。
-在 V15 基础上把默认 SMB 服务从 **Samba 3.6.25（仅 SMB1）** 换成 **ksmbd（内核态，SMB1 + SMB2 + SMB3）**，
-其余（exFAT/ext4 自动挂载、Web 终端、动态 ps2 共享、Material 主题）全部保留。
+在 V15 基础上：**默认 SMB 后端 = samba36（SMB1，老 OPL 实测可连）**，同时保留 **ksmbd（SMB2/3）** 作为可选后端；
+新增 **UDPBD 服务**（RiptOPL 整盘共享）；**WAN 口并入 LAN**，两个网口都能直接接 PS2 / 电脑（原 WAN 配置保留，可一键恢复）；
+**TTYD 网页终端**菜单（系统 → TTYD 终端）已恢复可用。
 
 ---
 
-## 一、V15 固件到底支持 SMB 哪个版本？（诊断结论）
+## 一、为什么要默认 samba36？
 
-**结论：V15 只支持 SMB1（NT1 / CIFS），不支持 SMB2、SMB3。**
+V16 最初默认用 ksmbd（内核态，理论支持 NT1 ~ SMB3.1.1），但实测结论：
 
-证据（直接从你给的 `firmware/immortalwrt-ath79-generic-pisen_wpr003n-squashfs-sysupgrade.bin` 里解出来的）：
+| 客户端 | samba36（SMB1） | ksmbd（开了 allow_legacy_protocols） |
+|---|---|---|
+| 老版本 OPL（只讲 SMB1） | **可连、可用**（V15 起一直用这套） | 连不上 |
+| RiptOPL 选 SMBv2 / SMBv3 | 不行（仅 SMB1） | **可连** |
+| Windows 10/11（SMB2/3） | 不行 | 可连 |
 
-| 检查项 | 实际值 |
-|---|---|
-| 固件里安装的 SMB 包 | `Package: samba36-server` / `Version: 3.6.25-15` / `Source: package/network/services/samba36` |
-| 固件里是否有 ksmbd / samba4 | **没有**（只有 samba36 一套） |
-| `/etc/samba/smb.conf.template` 写死的协议 | `server min protocol = NT1` |
-| Samba 3.6.x 的能力上限 | 3.x 系列根本没有 SMB2 实现（SMB2/3 是 Samba 4.0 才有的）；3.6 最高就是 NT1 |
-
-> 所以 V15 在 445 端口上只讲 SMB1 方言：老 OPL 能连，Windows 10/11 默认（禁用 SMB1 后）连不上，
-> RiptOPL 切到 “SMBv2” 模式也会握手失败。
-
-**关于 OPL 的一点实话**（改固件前先知道，避免白折腾）：
-
-- 官方 **Open PS2 Loader**（ps2homebrew/Open-PS2-Loader，含最新 v1.2.0 Beta）的 SMB 实现**仍然只有 SMBv1**；
-- 目前能走 SMB2 的是社区分支 **RiptOPL**（Network → SMB Version：SMBv1 / SMBv2，默认 SMBv1）；
-- 所以 V16 的做法是 **SMB1 和 SMB2/3 同时保留**：
-  - ksmbd 打开 `CONFIG_SMB_INSECURE_SERVER` + `allow_legacy_protocols` → 服务端方言范围 **NT1 ~ SMB3.1.1**；
-  - 老 OPL 走 SMB1、RiptOPL 选 SMBv2 走 SMB2.1、Windows 10/11 走 SMB2/3，都能连；
-  - 另外仍保留 V15 的 samba36 作为兜底后端（默认不启动、不占 445），万一 ksmbd 的 SMB1 跟你的 OPL 不合，一键切回去。
+ksmbd 3.4.5 的 SMB1 兼容层对老 OPL 的 SMB1 报文处理不完整；两者都要占 445 端口，同一时间只能跑一个。
+所以本版策略是：**默认 samba36 保证 OPL 能用，ksmbd 保留为一键切换的可选后端**（给 RiptOPL SMBv2/v3、Windows 用）。
 
 ---
 
-## 二、V16 改动总览
+## 二、本版改动总览
 
 | 改动 | 说明 |
 |---|---|
-| **默认 SMB 后端换成 ksmbd 3.4.5** | 内核态 SMB 服务（`kmod-fs-ksmbd` + `ksmbd-server`），`CONFIG_SMB_INSECURE_SERVER=y` → 支持 NT1(SMB1)/SMB2.0/2.1/SMB3.0/3.02/3.1.1 |
-| **SMB1 兼容保留** | uci `ksmbd.@globals[0].allow_legacy_protocols='1'` → init 生成 `server min protocol = NT1` + `server signing = disabled` |
-| **samba36 兜底后端** | 包还在，但默认不启动；`/usr/sbin/wpr003n-smb-apply samba36` 一键切回 V15 同款（Samba 3.6.25，SMB1，oplocks 等实测参数原样保留） |
-| **ps2 共享双写** | 插 U 盘时同时写 `ksmbd.ps2`（force_root/guest_ok/read_only=no/0777）与 `samba.ps2`，只重启当前后端 |
-| **LuCI 页面** | ① NAS → **网络共享 (KSMBD)**：全局 + 共享目录（luci-app-ksmbd，中文）；② NAS → **SMB 服务后端**：ksmbd / samba36 下拉切换 |
-| **主机名** | uci-defaults 写入 `system.@system[0].hostname='WPR003N'`（ksmbd 的 netbios name 取自内核 hostname） |
-| **WSD 发现** | 自动选中 `wsdd2`，Windows 10/11 的“网络”里能看到路由器 |
-| **体积/RAM** | ksmbd 在内核里跑，常驻用户态只有 `ksmbd.mountd`（几十 KB 级），比 samba4 方案（libs 6.6MB、几十 MB RAM）轻得多；镜像预计仍在 8MB 以内，16MB Flash / 64MB RAM 无压力 |
-| **V15 全部能力保留** | exFAT/ext4/vfat 三层挂载回退、热插拔自动挂载、`/dev/usbdisk` 软链、不插 U 盘不出共享、ttyd、Material 主题、关无线/关 IPv6/关 cron |
+| **默认 SMB 后端 = samba36** | Samba 3.6.25，仅 SMB1；`/etc/config/wpr003n` 默认 `backend='samba36'`，实测 OPL 可连 |
+| **启动加速** | SMB 不再等 rcS 跑到 S95：`/etc/init.d/wpr003n-smb`（S10）后台等 LAN 就绪即启动 samba36/ksmbd；U 盘尽早挂载、共享配置不变时不重启 SMB；跳过开机 `fstab` 同步等盘；禁用 `wsdd2`（启动里固定 sleep 5）；详见「六、启动加速」 |
+| **ksmbd 保留为可选后端** | `kmod-fs-ksmbd` 3.4.5 + `CONFIG_SMB_INSECURE_SERVER=y`（NT1 ~ SMB3.1.1），在「SMB 服务」页一键切换；默认不启动、不占 445 |
+| **SMB 菜单合并为一页** | 原「SMB 服务后端」与「网络共享 (KSMB)」合并为 **NAS → SMB 服务**：后端切换 + 描述/工作组 + 共享目录；原 ksmbd 独立菜单已停用（`controller/ksmbd.lua` 被空壳覆盖） |
+| **菜单改名/文案精简** | 菜单只保留 **SMB 服务** 与 **UDPBD 服务**，页面说明文字精简 |
+| **共享目录双后端同步** | 页面里编辑共享目录/工作组后，自动镜像到 `samba` 与 `ksmbd` 两套 uci，并重启当前后端；插拔 U 盘时仍自动增删 `ps2` 共享（`/mnt/sda1`） |
+| **WAN 口 = LAN 口** | 首次开机把 `eth1`（原 WAN）并入 `br-lan`，仅给 `wan`/`wan6` 加 `option auto '0'`（不自动启动），**不删除**接口及 firewall/dhcp 的 wan 配置；**两个网口都可直接接 PS2 或电脑**，以后在「系统 → 双网口模式」可一键切回 LAN+WAN |
+| **TTYD 网页终端** | 「系统 → TTYD 终端」自建 18.06 Lua 页面（终端 + 设置），不再使用不兼容的 19.07 `luci-app-ttyd` |
+| **UDPBD 服务** | 预编译 `udpbd-server`（mips 大端 musl），UDP 48573，开机自启，RiptOPL 直接连 |
+| **文件系统** | exFAT / ext4 / vfat 自动挂载（热插拔 + 开机兜底），不插 U 盘不出共享 |
+| **其它** | 主机名 WPR003N、root 密码 password、LAN 192.168.1.1、关无线/关 IPv6/关 cron、Material 主题、WSD（wsdd2） |
 
 ---
 
-## 三、切后端怎么用
+## 三、「SMB 服务」页怎么用
 
-**Web**：登录 LuCI → **NAS → SMB 服务后端** → 选 `ksmbd` 或 `samba36` → 保存并应用（自动停另一个、重启所选）。
+**Web**：登录 LuCI（`http://192.168.1.1`，密码 `password`）→ **NAS → SMB 服务**：
 
-**命令行 / Web 终端（系统 → 终端）**：
+- **SMB 后端**：
+  - `samba36（SMB1，兼容老 OPL，默认）` —— 日常用 OPL 就选它；
+  - `ksmbd（SMB2/SMB3，Windows、RiptOPL）` —— 需要 RiptOPL 的 SMBv2/v3 或 Windows 10/11 访问时选它。
+  切换后保存并应用：自动停用另一个服务、重启所选服务（445 端口同一时间只有一个监听）。
+- **描述 / 工作组**：同时写入 samba36 与 ksmbd。
+- **共享目录**：默认由热插拔脚本自动维护 `ps2 → /mnt/sda1`；在本页增删改后会同步到两套后端配置。
+
+**命令行（SSH）**：
 
 ```sh
-/usr/sbin/wpr003n-smb-apply ksmbd      # 切到 ksmbd（SMB1/2/3）
-/usr/sbin/wpr003n-smb-apply samba36    # 切到 samba36（仅 SMB1，V15 同款）
-```
-
-**验证当前生效的是哪个、以及协议**：
-
-```sh
-uci get wpr003n.smb.backend                 # ksmbd 或 samba36
-cat /var/etc/ksmbd/smb.conf                 # 看 [global] 里 server min protocol = NT1 / interfaces / 共享
-ps | grep -E 'ksmbd.mountd|smbd'            # 只能看到其中一个在跑
-netstat -lntp | grep ':445'                 # 445 只有监听者
-```
-
-Windows 侧验证协议版本（Win10/11 默认禁用 SMB1，能打开 `\\192.168.1.1\ps2` 就说明 SMB2/3 通了）：
-
-```powershell
-Get-SmbConnection -ServerName 192.168.1.1   # Dialect 列显示 3.1.1 / 3.0.2 / 2.1 等
+/usr/sbin/wpr003n-smb-apply samba36      # 切到 samba36（SMB1，OPL）
+/usr/sbin/wpr003n-smb-apply ksmbd        # 切到 ksmbd（SMB2/3）
+uci get wpr003n.smb.backend              # 看当前后端
+ps | grep -E 'ksmbd.mountd|smbd'         # 只能看到其中一个在跑
+netstat -lntp | grep ':445'              # 445 监听者
 ```
 
 ---
@@ -81,39 +67,83 @@ Get-SmbConnection -ServerName 192.168.1.1   # Dialect 列显示 3.1.1 / 3.0.2 / 
 
 1. 断电 → 按住复位键通电进 breed → `192.168.1.1` → 固件更新 → 选 **`immortalwrt-ath79-generic-pisen_wpr003n-squashfs-sysupgrade.bin`**。
 2. 刷完断电、插好 U 盘（exFAT / ext4 均可）、再通电。
-3. 约 1 分钟进管理页，密码 **`password`**，Material 主题。
-4. **NAS → 网络共享 (KSMBD)**：插 U 盘见 `ps2` 共享（`/mnt/sda1`，允许匿名用户、可写、Force Root、0777），拔掉自动消失。
-5. **NAS → SMB 服务后端**：默认 ksmbd。
+3. 进入管理页（**LAN 口或 WAN 口都能进**），密码 **`password`**，Material 主题。SMB 服务通常在 LAN 拿到 IP 后 1~2 秒内就绪（不用等管理页起来）；开机耗时可用 `cat /tmp/wpr003n-boot.log` 查看。
+4. **NAS → SMB 服务**：后端默认 `samba36`；共享目录见 `ps2`（`/mnt/sda1`，允许匿名、可写、0777），拔掉 U 盘自动消失。
+5. **NAS → UDPBD 服务**：默认启用 + 开机自启。
 6. PS2：
-   - 老 OPL：SMB 连 `192.168.1.1`，共享名 `ps2`，免密（走 SMB1，ksmbd 的 NT1 兼容层）；
-   - RiptOPL：Network → SMB Version 选 **SMBv2**，其余同上（走 SMB2.1）。
-7. 验证清单：能刷游戏列表 / 能进游戏 / 能在 OPL 里保存设置 / 运行中拔插 U 盘自动挂载 / Win10/11 能直接打开 `\\192.168.1.1\ps2`。
+   - 老 OPL：SMB 连 `192.168.1.1`，共享名 `ps2`，免密（SMB1，samba36）；
+   - RiptOPL：Network → SMB Version 选 **SMBv2** 时需把后端切到 `ksmbd`；选 **UDPBD** 协议则无需切换。
+7. 验证清单：老 OPL 能刷游戏列表 / 能进游戏 / 能保存设置 / 运行中拔插 U 盘自动挂载 / 两个网口都能连 / 切到 ksmbd 后 RiptOPL SMBv2 能连。
 
 ---
 
-## 五、源码说明
+## 五、双网口（默认双 LAN，可切回 WAN）
+
+WPR003N 的硬件网口：`eth0` 是交换机（switch0 端口 1 = 原来的 LAN 口），`eth1` 是独立 GMAC（原来的 WAN 口）。
+首次开机 `uci-defaults` 会把 `eth1` 加进 `network.lan.ifname`（`eth0 eth1`），同时给 `wan` / `wan6` 写入
+`option auto '0'`（netifd 的「不自动启动」开关；注意 netifd 并不识别 `disabled` 选项）。**`wan`/`wan6` 接口、防火墙 wan 区域/转发/规则、`dhcp.wan` 全部原样保留，没有删除。** 效果：
+
+- 默认「双 LAN」：两个网口在同一个 `br-lan` 网桥里，行为完全一致，都能拿 192.168.1.x / 访问管理页 / 连 PS2；
+- 需要外网时：**系统 → 双网口模式** 选「LAN + WAN」保存，或命令行执行
+  `/usr/sbin/wpr003n-wan wan`。`eth1` 会从 `br-lan` 移出并恢复为 WAN（DHCP 客户端），`eth0` 仍是 LAN；
+- 用完想回到双 LAN：同一页面选回「双 LAN」，或 `/usr/sbin/wpr003n-wan dual`；
+- 查看当前模式：`/usr/sbin/wpr003n-wan status`（`dual` / `wan`）。
+
+已在源码层面核对：`target/linux/ath79/base-files/etc/board.d/02_network` 中 `pisen,wpr003n` 是
+`ucidef_set_interface_wan "eth1"` + `ucidef_add_switch "switch0" "0@eth0" "1:lan"`。
+
+---
+
+## 六、启动加速（SMB 更早可用）
+
+V16 之前的问题：SMB 的兜底逻辑写在 `rc.local`（S95，rcS 最后一步），要等整套启动脚本（uhttpd、samba 自身、turboacc 等）全部跑完才真正可用；而且 U 盘热插拔时即使配置没变也会 `restart` samba，wsdd2 启动脚本里还有固定 `sleep 5`。现在改成：
+
+| 改动 | 效果 |
+|---|---|
+| 新增 `/etc/init.d/wpr003n-smb`（**START=10**，在 boot 之后、fstab/network 之前） | 只把 `/usr/sbin/wpr003n-smb-boot` 丢到后台，立即返回，不阻塞 rcS |
+| 后台助手 `/usr/sbin/wpr003n-smb-boot` | 并行等 LAN 和 U 盘：`br-lan` 一拿到 IP 就 `start` samba36（或 ksmbd），之后继续后台等 U 盘出现即挂载；**不再等 S95** |
+| 共享脚本 `/usr/sbin/wpr003n-smb-share` 幂等化 | uci 里 `ps2` 共享已一致时**不写 flash、不重启 SMB**（开机时 U 盘到位但配置没变 → 0 次重启）；只有真变了才 `restart` |
+| `/usr/sbin/wpr003n-usb`（占用锁） | 热插拔、开机助手、rc.local 都走同一个挂载/卸载函数，互斥锁防重复挂载；设备节点就绪轮询从 1 秒改为 0.2 秒 |
+| 清掉 `samba` / `ksmbd` 自带 rc.d 启动链接 | 开机只由 `wpr003n-smb` 拉起一次，避免 S40/S98 再启动一次（procd 重复 start 会重启进程） |
+| 禁用 `wsdd2` | 它的启动脚本里固定 `sleep 5`（且只在 Windows 网络发现时才用到），省 5 秒 + 内存；需要时装回：`/etc/init.d/wsdd2 enable` |
+| 跳过开机 `fstab` 同步挂载（`/etc/init.d/fstab disable`） | 不再在 S11 同步跑 `/sbin/block mount` 等盘；`fstab` 配置保留，挂载由 hotplug(10-mount) / `wpr003n-usb` / 开机助手完成 |
+| 诊断日志 `/tmp/wpr003n-boot.log` | 记录 uptime 秒数：`start` / `lan up` / `usb mounted` / `samba start issued` / `samba listening on 445`，一眼看出慢在哪一步；`logread -e wpr003n` 也有摘要 |
+
+**升级后怎么看效果**（SSH / TTYD 终端）：
+
+```sh
+cat /tmp/wpr003n-boot.log      # 例：12.3 smb-boot: lan up ... 12.9 ... listening on 445
+logread -e wpr003n | tail -10
+```
+
+---
+
+## 七、TTYD 网页终端（系统 → TTYD 终端）
+
+- **系统 → TTYD 终端 → 终端**：页面内嵌 `http://192.168.1.1:7681` 的命令行终端，用 `root` + 路由器密码登录（默认 `password`）；也提供新窗口打开链接。
+- **系统 → TTYD 终端 → 设置**：启用开关、端口（默认 7681，别设 0）、监听接口（默认 `@lan` 仅局域网）、登录凭据（`用户:密码`，可空）、启动命令（默认 `/bin/login`）。
+- 之前菜单丢失的原因：旧版从 19.07 导入的 `luci-app-ttyd` 是 JS 视图（18.06 Lua LuCI 无法渲染），且其 Makefile 写 `include ../../luci.mk`，复制进 `package/` 后路径失效，被 defconfig 直接丢弃（ttyd 本体能装、菜单没有）。
+- 现在 `diy-part1.sh` 不再导入 19.07 的 `luci-app-ttyd`，改为在 `files/` 里自建 18.06 Lua CBI 页面（`controller/ttyd.lua`、`model/cbi/wpr003n_ttyd.lua`、`view/wpr003n_ttyd_term.htm`），`diy-part2.sh` 只保留 `CONFIG_PACKAGE_ttyd=y`。
+
+---
+
+## 八、源码说明
 
 继续用 **`noame19/immortalwrt` 分支 `openwrt-18.06-k5.4`**（内核 5.4.203）。
 
-ksmbd 不需要外挂仓库：**现有 feeds 里就有**（`immortalwrt/packages` 分支 `openwrt-18.06`）：
-
-- `kernel/ksmbd` → `kmod-fs-ksmbd`（ksmbd 3.4.5，`KernelPackage/fs-ksmbd`，依赖 `kmod-fs-nfsd`/`kmod-nf-nathelper-extra`/`kmod-crypto-*`，18.06 底座里都有）
+- `kernel/ksmbd` → `kmod-fs-ksmbd`（ksmbd 3.4.5，来自 `immortalwrt/packages` `openwrt-18.06`）
 - `net/ksmbd-tools` → `ksmbd-server`（`ksmbd.mountd` + `/etc/init.d/ksmbd` + `smb.conf.template`）
-- `immortalwrt/luci` 分支 `openwrt-18.06-k5.4` → `luci-app-ksmbd`（Lua CBI 页面，自带 zh-cn）
-
-> ksmbd 的 init 脚本逻辑（读 `uci ksmbd` → 生成 `/var/etc/ksmbd/smb.conf`）：
-> `allow_legacy_protocols=1` 时会追加 `server min protocol = NT1` + `server signing = disabled`；
-> 共享段的 `force_root=1` 会生成 `force user = root` / `force group = root`（等价于 V15 samba 的 `force user = root`）。
+- `luci-app-ksmbd` → 只保留其 CBI 共享目录/中文词条能力，菜单入口由本固件接管
 
 ---
 
-## 六、本目录包含的文件
+## 九、本目录包含的文件
 
 ```
 wpr003n-overlay-V16/
 ├── .github/workflows/build-wpr003n.yml   ← GitHub Actions 工作流（手动触发）
 ├── wpr003n.config                        ← 极简目标配置
-├── diy-part1.sh                          ← 引入 ttyd + rootfs 注入（ksmbd 配置/后端切换/双写共享/热插拔/UDPBD 服务）
+├── diy-part1.sh                          ← 引入 ttyd 本体 + rootfs 注入（SMB 合并页/后端切换/双写共享（幂等）/USB 助手/开机加速/热插拔/UDPBD/双网口/TTYD 页）
 ├── diy-part2.sh                          ← 追加软件包 + defconfig + 校验 ksmbd 配置 + 字体美化
 ├── udpbd-server                          ← UDPBD 服务端预编译二进制（mips 大端 musl，636KB，必须放在仓库根目录）
 ├── build-locally.sh                      ← WSL2 / Ubuntu 本地编译（含自动复制固件到 C 盘）
@@ -124,72 +154,39 @@ wpr003n-overlay-V16/
 
 ---
 
-## 七、怎么编译
+## 十、怎么编译（GitHub Actions）
 
-**方式 A — 本地 Ubuntu / WSL2（推荐）**，详见 `LOCAL-BUILD.md`：
-
-```bash
-cd wpr003n-overlay-V16
-sudo bash test-hotplug.sh      # 可选：先跑逻辑回归（Linux 机器）
-sudo bash build-locally.sh
-```
-
-编译完固件自动出现在 `C:\wpr003n\firmware\`（`OUT_DIR` 可改）。
-
-**方式 B — GitHub Actions（不想装 WSL 时用这个）**：
-
-1. 新建一个 GitHub 仓库（public 免额度，private 每月 2000 分钟也够一次 40~60 分钟的编译）。
-2. 仓库根目录需要 5 个文件（其余 md/测试脚本不用传）：
+1. 仓库根目录需要 5 个文件（其余 md / 测试脚本不用传）：
    - `diy-part1.sh`
    - `diy-part2.sh`
    - `wpr003n.config`
-   - `udpbd-server`（UDPBD 服务端二进制，636KB，直接从 update zip 里拖上去）
-   - `.github/workflows/build-wpr003n.yml`（网页上新建文件时直接输入带斜杠的完整路径即可建出目录）
-   也可以直接解压 `wpr003n-overlay-V16.zip` 后整包上传（`Add file → Upload files` 支持拖整个文件夹）。
-3. 仓库 → **Actions** → 选 **Build WPR003N V16 (18.06-k5.4 + ksmbd SMB1/2/3)** → **Run workflow**。
-   > 工作流只有 `workflow_dispatch`（手动），不监听 push/pull_request：**往仓库传文件不会自动触发编译**。
-   > 如果以前传过 V15 / P3TERX 模板的 workflow，请到仓库 `.github/workflows/` 里把其它 `.yml` 删掉，否则它们可能还带 `on: push`。
-4. 等 40~60 分钟跑完 → 在本次 run 页面底部 **Artifacts** 下载 `WPR003N-V16-sysupgrade` → 解压得到 `immortalwrt-ath79-generic-pisen_wpr003n-squashfs-sysupgrade.bin`。
-5. 失败的话把失败步骤（Install feeds / diy-part2 / Compile firmware）最后 50 行日志发出来。
-
-> 已修复的编译坑：**`package/feeds/packages/vim [host] failed to build` / `No rule to make target 'host-compile'`**。
-> 原因：从 19.07 引入的 `ttyd 1.5.2` 写了 `PKG_BUILD_DEPENDS:=vim/host`（只为拿 `xxd` 生成 `html.h`），而 18.06 feed 的 vim 包 `include` 了 `host-build.mk` 却没写 `$(eval $(call HostBuild))`，host 构建没有目标可执行。
-> 修复：`diy-part1.sh` 删掉 ttyd 的 `vim/host` 依赖；构建机 apt 装 `xxd`（`ttyd` 的 CMake 用 PATH 里的 `xxd`）；`diy-part2.sh` 再给 vim 补 `$(eval $(call HostBuild))` 兜底；工作流里加了防回归检查。
-
-> 工作流已按 2026 年的 GitHub 环境修过：`checkout@v4` + `upload-artifact@v4`（v3 已停用）、去掉第三方 cache action 和外链依赖脚本、apt 包清单写死、`[ -e ] && mv` 改成 if 判断（原来在 `bash -e` 下会直接让步骤失败）。
-
-> ⚠️ 只刷 **`immortalwrt-ath79-generic-pisen_wpr003n-squashfs-sysupgrade.bin`**（前缀 `immortalwrt-`），别刷 factory 版。
+   - `udpbd-server`
+   - `.github/workflows/build-wpr003n.yml`
+2. 仓库 → **Actions** → 选 **Build WPR003N V16** → **Run workflow**。
+   > 工作流只有 `workflow_dispatch`（手动），传文件不会自动触发编译。
+3. 等 40~60 分钟跑完 → 本次 run 页面底部 **Artifacts** 下载 `WPR003N-V16-sysupgrade` → 解压得到
+   `immortalwrt-ath79-generic-pisen_wpr003n-squashfs-sysupgrade.bin`。
+4. ⚠️ 只刷 **`immortalwrt-…-sysupgrade.bin`**。
 
 ---
 
-## 七点五、UDPBD 服务（PS2 整盘共享，开机自启）
+## 十一、UDPBD 服务（PS2 整盘共享，开机自启）
 
-固件内置 `udpbd-server`（mips 大端 musl 预编译版，与 V15 上实测可用的同一文件），首次开机默认**启用 + 开机自启**：
-
-- 服务脚本 `/etc/init.d/udpbd`，**START=20**（`S20network` 之后、`samba` S40 / `ksmbd` S98 之前），procd 托管、异常退出自动重启。
-- 实际启动的是 `/usr/sbin/udpbd-run`：每 2 秒检查一次整盘设备（`/dev/sda` → `sdb` → `sdc` → `sdd`），发现后 `exec udpbd-server /dev/sda`。开机时 USB 枚举慢也不会漏，且不阻塞 rcS；拔盘后重新插上也能自动恢复。
-- 共享的是**整盘**（`/dev/sda`），不是分区（`/dev/sda1`）；UDP 端口固定 **48573 (0xBDBD)**。
-- LuCI 新增 **NAS → UDPBD 服务**：
-  - **启用 UDPBD 服务**：关掉立即 `stop`，开机也不跑；
-  - **开机自启动**：控制 `/etc/rc.d/S20udpbd`（不勾选则只手动启动）；
-  - **共享设备**：`auto` 或手填 `/dev/sda`、`/dev/sdb`；
-  - 点「保存并应用」后调用 `/usr/sbin/wpr003n-udpbd-apply` 立即生效。
+- `/etc/init.d/udpbd`，**START=20**（网络之后），procd 托管；实际启动 `/usr/sbin/udpbd-run`：
+  每 2 秒找一次整盘（`/dev/sda` → `sdb` → `sdc` → `sdd`），找到后 `exec udpbd-server /dev/sda`。
+- 共享**整盘**，不是分区；UDP 端口 **48573 (0xBDBD)**。
+- **NAS → UDPBD 服务**：启用开关、开机自启、共享设备（auto 或指定 `/dev/sdb`）。
 - 命令行核对：`/etc/init.d/udpbd running && echo running`、`ps | grep [u]dpbd-server`、`logread -e udpbd`。
-- 与 SMB 并存：SMB 用 `/dev/sda1` 分区挂载，UDPBD 用 `/dev/sda` 整盘，互不冲突；但 UDPBD 使用中**不要热插拔 U 盘**。
+- 与 SMB 并存：SMB 用 `/dev/sda1` 分区挂载，UDPBD 用 `/dev/sda` 整盘；UDPBD 使用中不要热插拔 U 盘。
 
 ---
 
-## 八、已知边界 / 排错
+## 十二、已知边界 / 排错
 
-- **ksmbd 的 SMB1（NT1）属于“老协议兼容层”**：OpenWrt 官方也标注为 insecure/legacy。它按 SMB1 规范实现了完整命令集（`smb1pdu.c` 8千多行），但毕竟不如 samba36 被 OPL 验证得多。
-  如果老 OPL 连 ksmbd 时出现“能列目录但进不去/连不上”，先切 `samba36` 确认 U 盘和游戏文件没问题，再决定用哪个后端长期跑。
-- **Windows 11 匿名访问被拦**：Win11 默认禁止“不安全的来宾登录”（SMB2/3 未签名 guest）。
-  现象是提示“你组织的安全策略阻止未经身份验证的来宾访问”。这是**客户端策略**，与固件无关：
-  组策略 `计算机配置 → 管理模板 → 网络 → Lanman 工作站 → 启用不安全的来宾登录`，或注册表
-  `HKLM\SYSTEM\CurrentControlSet\Services\LanmanWorkstation\Parameters\AllowInsecureGuestAuth=1`。
-- **Windows 10/11 默认禁用 SMB1**：所以 V15 在 Win10/11 上打不开共享是正常的，V16 用 SMB2/3 就没这个问题。
-- **不想开放 SMB1**：`uci set ksmbd.@globals[0].allow_legacy_protocols='0' && uci commit ksmbd && /etc/init.d/ksmbd restart`（此时只服务 SMB2.0 及以上；RiptOPL 请选 SMBv2）。
-- **ps2 共享不出现**：和 V15 一样，只有 U 盘真正挂上才加共享。`df -h /mnt/sda1` 一锤定音（几十 MB = 没挂上，指向 flash；~59G = 挂上了）。
-- **U 盘文件损坏**（多次异常拔插）表现为“能列游戏但进不去”，插 PS2 用 OPL USB 模式可区分。
-- **OPL 黑屏**：先查 OPL 自身分辨率设置（改回 480i），与固件无关。
-- **`make defconfig` 把 ksmbd 关掉了**：`diy-part2.sh` 会直接报 `[MISS] CONFIG_PACKAGE_kmod-fs-ksmbd=y` 并退出，往上翻 `feeds update/install` 的输出，确认 `immortalwrt/packages` 的 `openwrt-18.06` 分支能拉到 `kernel/ksmbd` 与 `net/ksmbd-tools`。
+- **ksmbd 的 SMB1 对老 OPL 不兼容**（实测）：老 OPL 请保持默认 `samba36`；RiptOPL 选 SMBv2/v3 时再切 `ksmbd`。
+- **Windows 11 匿名访问被拦**：Win11 默认禁止不安全的来宾登录，需在客户端开启
+  `AllowInsecureGuestAuth=1` /「启用不安全的来宾登录」，与固件无关。
+- **ps2 共享不出现**：只有 U 盘真正挂上才加共享。`df -h /mnt/sda1` 一锤定音（几十 MB = 没挂上，指向 flash）。
+- **换 U 盘后 UDPBD 不生效**：UDPBD 是整盘读取、不支持热插拔，换盘后重启路由器或在页面点「保存并应用」。
+- **想恢复 WAN 口**：无需重建配置——**系统 → 双网口模式** 选「LAN + WAN」保存，或执行 `/usr/sbin/wpr003n-wan wan`（原 wan/wan6 接口与防火墙 wan 规则都还在，只是被禁用）；想回到双 LAN 用 `/usr/sbin/wpr003n-wan dual`。
+- **TTYD 终端页面空白**：先确认「TTYD 终端 → 设置」里已启用、端口是固定值（非 0）、监听接口为 `@lan`；浏览器若拦截混合内容可点页面上的「在新窗口打开终端」。

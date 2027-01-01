@@ -59,8 +59,9 @@ CONFIG_PACKAGE_luci-theme-bootstrap=y
 CONFIG_PACKAGE_luci-theme-material=y
 CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
 # ---------- Web 终端 ----------
+# 只装 ttyd 本体；LuCI 的「系统 -> TTYD 终端」菜单由 diy-part1 的 files/ 自建 Lua CBI 提供，
+# 不再选 19.07 版 luci-app-ttyd（JS 视图不兼容 18.06，且旧导入的 Makefile 路径错误导致被丢弃）
 CONFIG_PACKAGE_ttyd=y
-CONFIG_PACKAGE_luci-app-ttyd=y
 # ---------- 关闭无线（PS2 专用，不需要 wifi）----------
 # 设备默认会带 kmod-ath9k + wpad，这里显式剔除，缩小镜像、省启动与 RAM
 CONFIG_PACKAGE_kmod-ath9k=n
